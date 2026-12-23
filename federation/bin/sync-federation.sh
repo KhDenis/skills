@@ -743,6 +743,219 @@ if ! sync_antigravity_projects; then
   ERRORS=$((ERRORS + 1))
 fi
 
+# 4c. Optional AGY overlay sync (policy, hooks merge, plugins; config.json untouched)
+sync_agy_overlay() {
+  local agy_src="$OVERLAY_REAL/agy"
+  if [[ ! -d "$agy_src" ]]; then
+    return 0
+  fi
+
+  local agy_src_real
+  agy_src_real="$(realpath_safe "$agy_src")"
+  if [[ "$OVERLAY_REAL" != "$EMPIRE_CFG_REAL" ]]; then
+    sync_symlink "$agy_src_real" "$EMPIRE_CFG/agy"
+  fi
+
+  local policy_file="$agy_src_real/policy.json"
+  local hooks_src="$agy_src_real/hooks.json"
+  local hooks_dst="$HOME/.gemini/config/hooks.json"
+  local plugins_src="$agy_src_real/plugins"
+  local plugins_dst="$HOME/.gemini/config/plugins"
+
+  if ! python3 - "$policy_file" "$hooks_src" "$hooks_dst" "$ROLE" "$MODE" <<'PY'
+import json, os, pathlib, sys, tempfile
+
+policy_path = pathlib.Path(sys.argv[1])
+hooks_src = pathlib.Path(sys.argv[2])
+hooks_dst = pathlib.Path(sys.argv[3])
+role = sys.argv[4]
+mode = sys.argv[5]
+
+def load_policy(path):
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"ERROR: invalid JSON in AGY policy {path}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(data, dict):
+        print(f"ERROR: AGY policy must be a JSON object: {path}", file=sys.stderr)
+        sys.exit(1)
+    for key in ("hookRoles", "pluginRoles"):
+        val = data.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, dict):
+            print(f"ERROR: AGY policy '{key}' must be an object in {path}", file=sys.stderr)
+            sys.exit(1)
+        for name, roles in val.items():
+            if not isinstance(roles, list) or not all(isinstance(r, str) for r in roles):
+                print(f"ERROR: AGY policy '{key}.{name}' must be a list of strings in {path}", file=sys.stderr)
+                sys.exit(1)
+    return data
+
+policy = load_policy(policy_path)
+hook_roles = policy.get("hookRoles") or {}
+
+if not hooks_src.is_file():
+    sys.exit(0)
+
+try:
+    overlay_hooks = json.loads(hooks_src.read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"ERROR: invalid JSON in overlay hooks file {hooks_src}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(overlay_hooks, dict):
+    print(f"ERROR: overlay hooks file must be a JSON object: {hooks_src}", file=sys.stderr)
+    sys.exit(1)
+
+active = {}
+for k, v in overlay_hooks.items():
+    allowed = hook_roles.get(k)
+    if allowed is not None and role not in allowed:
+        continue
+    active[k] = v
+
+if not active:
+    sys.exit(0)
+
+existing_mode = 0o600
+if hooks_dst.exists():
+    try:
+        existing_mode = hooks_dst.stat().st_mode & 0o777
+    except OSError:
+        existing_mode = 0o600
+    try:
+        cur_raw = hooks_dst.read_text(encoding="utf-8")
+        cur_data = json.loads(cur_raw)
+    except Exception as exc:
+        print(f"ERROR: refusing to overwrite corrupted hooks file {hooks_dst}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(cur_data, dict):
+        print(f"ERROR: refusing to overwrite non-object hooks file {hooks_dst}", file=sys.stderr)
+        sys.exit(1)
+else:
+    if mode == "check":
+        print(f"ERROR: missing AGY hooks file: {hooks_dst} (active keys: {', '.join(sorted(active))})", file=sys.stderr)
+        sys.exit(1)
+    cur_data = {}
+
+drifted = [k for k, v in sorted(active.items()) if k not in cur_data or cur_data[k] != v]
+if not drifted:
+    sys.exit(0)
+
+if mode == "check":
+    print(f"ERROR: AGY hooks out of sync in {hooks_dst}: {', '.join(drifted)}", file=sys.stderr)
+    sys.exit(1)
+
+merged = dict(cur_data)
+for k, v in active.items():
+    merged[k] = v
+
+hooks_dst.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=".hooks.", suffix=".tmp", dir=str(hooks_dst.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(merged, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, existing_mode)
+    os.replace(tmp, hooks_dst)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+  then
+    ERRORS=$((ERRORS + 1))
+  fi
+
+  if [[ -d "$plugins_src" ]]; then
+    local plugins_src_real
+    plugins_src_real="$(realpath_safe "$plugins_src")"
+    shopt -s nullglob
+    local pdir
+    for pdir in "$plugins_src_real"/*; do
+      [[ -d "$pdir" && -f "$pdir/plugin.json" ]] || continue
+      local pname role_state
+      pname="${pdir##*/}"
+      role_state="$(python3 - "$policy_file" "$pname" "$ROLE" <<'PY'
+import json, pathlib, sys
+policy_path, name, role = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+if not policy_path.is_file():
+    print("allow")
+    sys.exit(0)
+try:
+    data = json.loads(policy_path.read_text(encoding="utf-8"))
+except Exception:
+    print("invalid")
+    sys.exit(0)
+if not isinstance(data, dict):
+    print("invalid")
+    sys.exit(0)
+pr = data.get("pluginRoles")
+if pr is None:
+    print("allow")
+    sys.exit(0)
+if not isinstance(pr, dict):
+    print("invalid")
+    sys.exit(0)
+allowed = pr.get(name)
+if allowed is None:
+    print("allow")
+elif isinstance(allowed, list) and all(isinstance(r, str) for r in allowed):
+    print("allow" if role in allowed else "deny")
+else:
+    print("invalid")
+PY
+)"
+      if [[ "$role_state" == "invalid" ]]; then
+        continue
+      fi
+
+      local dst="$plugins_dst/$pname"
+      local pdir_real
+      pdir_real="$(realpath_safe "$pdir")"
+      local owned_link=0
+      if [[ -L "$dst" ]]; then
+        local cur cur_real
+        cur="$(readlink "$dst")"
+        cur_real="$(realpath_safe "$cur")"
+        if [[ "$cur" == "$plugins_src_real/"* || "$cur_real" == "$plugins_src_real/"* || "$cur" == "$EMPIRE_CFG/agy/plugins/"* ]]; then
+          owned_link=1
+        fi
+      fi
+
+      if [[ "$role_state" == "deny" ]]; then
+        if ((owned_link == 1)); then
+          if [[ "$MODE" == "check" ]]; then
+            err "Overlay plugin '$pname' symlink present for disallowed role '$ROLE': $dst"
+          else
+            rm -f -- "$dst"
+            echo "INFO: removed role-excluded overlay plugin symlink: $dst (role=$ROLE)"
+          fi
+        else
+          echo "INFO: skipping overlay plugin '$pname' for role '$ROLE'"
+        fi
+        continue
+      fi
+
+      if [[ -L "$dst" && "$owned_link" -eq 0 ]]; then
+        err "Refusing to overwrite foreign plugin symlink: $dst -> $(readlink "$dst") (expected overlay -> $pdir_real)"
+        continue
+      fi
+      sync_symlink "$pdir_real" "$dst"
+    done
+    shopt -u nullglob
+  fi
+}
+
+sync_agy_overlay
+# end 4c AGY overlay sync
+
 # 5. Install/check portable CLI symlinks in ~/.local/bin/
 LOCAL_BIN="$HOME/.local/bin"
 if [[ "$MODE" == "sync" ]]; then

@@ -545,6 +545,326 @@ if role == "center":
     if g5_err == 0:
         ok(f"Gate 5 (AGY & Codex Sync): {len(expected_files)} AGY entries, all projects trusted in Codex")
 
+# Gate 5 (AGY overlay & orphan MCP cache; config.json untouched)
+import shlex
+
+ALLOWED_AGY_TOOLS = frozenset({
+    "read_file",
+    "edit_file",
+    "write_file",
+    "run_command",
+    "manage_task",
+    "search_web",
+})
+CMD_WRAPPERS = frozenset({"env", "sh", "bash", "zsh", "python", "python3", "node", "uv"})
+
+def parse_frontmatter(text):
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return None
+
+    def strip_quotes(val):
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            return val[1:-1]
+        return val
+
+    def strip_comment(val):
+        in_q = None
+        for i, ch in enumerate(val):
+            if ch in ("'", '"'):
+                if in_q is None:
+                    in_q = ch
+                elif in_q == ch:
+                    in_q = None
+            elif ch == "#" and in_q is None and (i == 0 or val[i - 1].isspace()):
+                return val[:i].rstrip()
+        return val.rstrip()
+
+    fm = {}
+    i = 1
+    while i < end_idx:
+        raw = lines[i]
+        i += 1
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if raw[:1].isspace() or ":" not in raw:
+            continue
+        key, rest = raw.split(":", 1)
+        key = key.strip()
+        rest = strip_comment(rest).strip()
+        if rest == "":
+            items = []
+            while i < end_idx:
+                nxt = lines[i]
+                nst = nxt.strip()
+                if not nst or nst.startswith("#"):
+                    i += 1
+                    continue
+                if nxt[:1].isspace() and nst.startswith("- "):
+                    items.append(strip_quotes(strip_comment(nst[2:])))
+                    i += 1
+                    continue
+                break
+            fm[key] = items if items else ""
+        elif rest in (">", "|", ">-", "|-"):
+            block = []
+            while i < end_idx:
+                nxt = lines[i]
+                if nxt.strip() == "" or nxt[:1].isspace():
+                    block.append(nxt.strip())
+                    i += 1
+                    continue
+                break
+            fm[key] = " ".join(b for b in block if b)
+        elif rest.startswith("[") and rest.endswith("]"):
+            inner = rest[1:-1].strip()
+            fm[key] = [strip_quotes(x) for x in inner.split(",") if x.strip()] if inner else []
+        elif rest == "true":
+            fm[key] = True
+        elif rest == "false":
+            fm[key] = False
+        else:
+            fm[key] = strip_quotes(rest)
+    return fm
+
+def iter_hook_commands(node):
+    if isinstance(node, dict):
+        if "command" in node:
+            yield node["command"]
+        for k, v in node.items():
+            if k != "command":
+                yield from iter_hook_commands(v)
+    elif isinstance(node, list):
+        for item in node:
+            yield from iter_hook_commands(item)
+
+def check_command_executable(cmd):
+    if isinstance(cmd, str):
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError as exc:
+            return f"unparseable command ({exc})"
+    elif isinstance(cmd, list) and all(isinstance(t, str) for t in cmd):
+        tokens = list(cmd)
+    else:
+        return None
+    if not tokens:
+        return None
+    idx = 0
+    while idx < len(tokens):
+        base = os.path.basename(tokens[idx])
+        if base in CMD_WRAPPERS:
+            idx += 1
+            while idx < len(tokens) and (tokens[idx].startswith("-") or (base == "env" and "=" in tokens[idx] and not tokens[idx].startswith("/"))):
+                idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return None
+    raw_tok = tokens[idx]
+    expanded = os.path.expanduser(os.path.expandvars(raw_tok))
+    if expanded.startswith("/"):
+        if not os.path.exists(expanded):
+            return f"missing script: {expanded}"
+        if not os.access(expanded, os.X_OK):
+            return f"script is not executable (+x): {expanded}"
+    elif ("/" in expanded or os.path.exists(expanded)) and os.path.isfile(expanded):
+        if not os.access(expanded, os.X_OK):
+            return f"script is not executable (+x): {expanded}"
+    return None
+
+def norm_mcp_name(name):
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+env_overlay = os.environ.get("EMPIRE_OVERLAY_DIR", "").strip()
+if env_overlay:
+    agy_overlay_dir = pathlib.Path(env_overlay).expanduser() / "agy"
+elif (manifest_path.parent / "agy").is_dir():
+    agy_overlay_dir = manifest_path.parent / "agy"
+else:
+    agy_overlay_dir = pathlib.Path.home() / ".config" / "empire" / "agy"
+
+if agy_overlay_dir.is_dir():
+    agy_err = 0
+    policy_data = {}
+    policy_path = agy_overlay_dir / "policy.json"
+    if policy_path.exists():
+        try:
+            loaded = json.loads(policy_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                fail(f"Gate 5 (AGY policy): must be a JSON object: {policy_path}")
+                agy_err += 1
+            else:
+                for pkey in ("hookRoles", "pluginRoles"):
+                    pval = loaded.get(pkey)
+                    if pval is not None and (
+                        not isinstance(pval, dict)
+                        or not all(isinstance(v, list) and all(isinstance(r, str) for r in v) for v in pval.values())
+                    ):
+                        fail(f"Gate 5 (AGY policy): '{pkey}' must map names to lists of role strings")
+                        agy_err += 1
+                policy_data = loaded
+        except Exception as exc:
+            fail(f"Gate 5 (AGY policy): invalid JSON in {policy_path}: {exc}")
+            agy_err += 1
+
+    hook_roles = policy_data.get("hookRoles") if isinstance(policy_data.get("hookRoles"), dict) else {}
+    plugin_roles = policy_data.get("pluginRoles") if isinstance(policy_data.get("pluginRoles"), dict) else {}
+
+    hooks_overlay_path = agy_overlay_dir / "hooks.json"
+    if hooks_overlay_path.exists():
+        try:
+            hooks_overlay = json.loads(hooks_overlay_path.read_text(encoding="utf-8"))
+            if not isinstance(hooks_overlay, dict):
+                fail(f"Gate 5 (AGY hooks): overlay must be a JSON object: {hooks_overlay_path}")
+                agy_err += 1
+                hooks_overlay = {}
+        except Exception as exc:
+            fail(f"Gate 5 (AGY hooks): invalid JSON in {hooks_overlay_path}: {exc}")
+            agy_err += 1
+            hooks_overlay = {}
+
+        active_hooks = {
+            k: v
+            for k, v in hooks_overlay.items()
+            if (hook_roles.get(k) is None or role in hook_roles.get(k, []))
+        }
+        if active_hooks:
+            target_hooks_path = pathlib.Path.home() / ".gemini" / "config" / "hooks.json"
+            if not target_hooks_path.is_file():
+                fail(f"Gate 5 (AGY hooks): missing {target_hooks_path}")
+                agy_err += 1
+            else:
+                try:
+                    target_hooks = json.loads(target_hooks_path.read_text(encoding="utf-8"))
+                    if not isinstance(target_hooks, dict):
+                        fail(f"Gate 5 (AGY hooks): target must be a JSON object: {target_hooks_path}")
+                        agy_err += 1
+                    else:
+                        drifted = [k for k, v in sorted(active_hooks.items()) if k not in target_hooks or target_hooks[k] != v]
+                        if drifted:
+                            fail(f"Gate 5 (AGY hooks): out-of-sync keys in {target_hooks_path}: {', '.join(drifted)}")
+                            agy_err += 1
+                except Exception as exc:
+                    fail(f"Gate 5 (AGY hooks): invalid JSON in {target_hooks_path}: {exc}")
+                    agy_err += 1
+            for hname, hval in sorted(active_hooks.items()):
+                for cmd in iter_hook_commands(hval):
+                    problem = check_command_executable(cmd)
+                    if problem:
+                        fail(f"Gate 5 (AGY hooks): hook '{hname}' {problem}")
+                        agy_err += 1
+
+    plugins_overlay_dir = agy_overlay_dir / "plugins"
+    plugins_target_dir = pathlib.Path.home() / ".gemini" / "config" / "plugins"
+    if plugins_overlay_dir.is_dir():
+        plugins_overlay_real = os.path.realpath(plugins_overlay_dir)
+        for pdir in sorted(plugins_overlay_dir.iterdir()):
+            pjson = pdir / "plugin.json"
+            if not pdir.is_dir() or not pjson.is_file():
+                continue
+            pname = pdir.name
+            try:
+                pdata = json.loads(pjson.read_text(encoding="utf-8"))
+                if not isinstance(pdata, dict) or not isinstance(pdata.get("name"), str) or not pdata["name"].strip():
+                    fail(f"Gate 5 (AGY plugins): invalid plugin.json in {pname} (non-empty string 'name' required)")
+                    agy_err += 1
+            except Exception as exc:
+                fail(f"Gate 5 (AGY plugins): invalid JSON in {pjson}: {exc}")
+                agy_err += 1
+
+            pdir_real = os.path.realpath(pdir)
+            target_link = plugins_target_dir / pname
+            allowed_roles = plugin_roles.get(pname)
+            role_allowed = allowed_roles is None or role in allowed_roles
+
+            if role_allowed:
+                if not target_link.is_symlink():
+                    fail(f"Gate 5 (AGY plugins): missing or non-symlink plugin '{pname}' at {target_link}")
+                    agy_err += 1
+                elif os.path.realpath(target_link) != pdir_real:
+                    fail(f"Gate 5 (AGY plugins): plugin '{pname}' symlink target mismatch at {target_link}")
+                    agy_err += 1
+            else:
+                if target_link.is_symlink():
+                    raw_t = os.readlink(target_link)
+                    real_t = os.path.realpath(raw_t)
+                    if real_t == pdir_real or raw_t.startswith(plugins_overlay_real + os.sep):
+                        fail(f"Gate 5 (AGY plugins): plugin '{pname}' symlink active for disallowed role '{role}'")
+                        agy_err += 1
+
+            agents_dir = pdir / "agents"
+            if agents_dir.is_dir():
+                for agent_md in sorted(agents_dir.glob("*.md")):
+                    fm = parse_frontmatter(agent_md.read_text(encoding="utf-8"))
+                    if fm is None:
+                        fail(f"Gate 5 (AGY plugins): missing YAML frontmatter in {pname}/agents/{agent_md.name}")
+                        agy_err += 1
+                        continue
+                    if not isinstance(fm.get("name"), str) or not fm["name"].strip():
+                        fail(f"Gate 5 (AGY plugins): missing/empty 'name' in {pname}/agents/{agent_md.name}")
+                        agy_err += 1
+                    if not isinstance(fm.get("description"), str) or not fm["description"].strip():
+                        fail(f"Gate 5 (AGY plugins): missing/empty 'description' in {pname}/agents/{agent_md.name}")
+                        agy_err += 1
+                    if fm.get("subagent") is not True:
+                        fail(f"Gate 5 (AGY plugins): 'subagent' must be true in {pname}/agents/{agent_md.name}")
+                        agy_err += 1
+                    if fm.get("mainAgent") is not False:
+                        fail(f"Gate 5 (AGY plugins): 'mainAgent' must be false in {pname}/agents/{agent_md.name}")
+                        agy_err += 1
+                    tools = fm.get("tools")
+                    if not isinstance(tools, list) or not tools:
+                        fail(f"Gate 5 (AGY plugins): explicit non-empty 'tools' list required in {pname}/agents/{agent_md.name}")
+                        agy_err += 1
+                    else:
+                        bad_tools = [t for t in tools if not isinstance(t, str) or t not in ALLOWED_AGY_TOOLS]
+                        if bad_tools:
+                            fail(f"Gate 5 (AGY plugins): disallowed tool(s) in {pname}/agents/{agent_md.name}: {', '.join(map(str, bad_tools))}")
+                            agy_err += 1
+
+    if agy_err == 0:
+        ok("Gate 5 (AGY Overlay): policy, hooks, plugins & agent frontmatter valid")
+    print("[INFO] Gate 5 (AGY Runtime): Language Server plugin/hook load state is UNKNOWN (static audit only)")
+
+# Gate 5 (Orphan MCP tool cache directories; key names only, zero secret values read/printed)
+mcp_cache_dir = pathlib.Path.home() / ".gemini" / "antigravity" / "mcp"
+if mcp_cache_dir.is_dir():
+    known_raw = set()
+    known_norm = set()
+    mcp_cfg_files = [pathlib.Path.home() / ".gemini" / "config" / "mcp_config.json"]
+    plugins_dir_for_mcp = pathlib.Path.home() / ".gemini" / "config" / "plugins"
+    if plugins_dir_for_mcp.is_dir():
+        mcp_cfg_files.extend(sorted(plugins_dir_for_mcp.glob("*/mcp_config.json")))
+    for mcfg in mcp_cfg_files:
+        if not mcfg.is_file():
+            continue
+        try:
+            mobj = json.loads(mcfg.read_text(encoding="utf-8"))
+        except Exception:
+            warn(f"Gate 5 (MCP cache): unreadable JSON in {mcfg.name}")
+            continue
+        if isinstance(mobj, dict) and isinstance(mobj.get("mcpServers"), dict):
+            for srv_name in mobj["mcpServers"].keys():
+                known_raw.add(str(srv_name))
+                known_norm.add(norm_mcp_name(str(srv_name)))
+    for entry in sorted(mcp_cache_dir.iterdir()):
+        if not entry.is_dir():
+            continue
+        if entry.name not in known_raw and norm_mcp_name(entry.name) not in known_norm:
+            file_count = sum(1 for f in entry.rglob("*") if f.is_file())
+            warn(f"Gate 5 (MCP cache): orphan directory '{entry.name}' ({file_count} file(s)) — removal requires HITL")
+# end Gate 5 AGY & MCP cache
+
 # Gate 6: Clutter & TTL warnings
 for tmp_dir_name in ("scratch", "worktrees"):
     tdir = ws / tmp_dir_name
