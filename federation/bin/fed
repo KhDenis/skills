@@ -392,6 +392,9 @@ PY
   cmd_init "$target_dir"
   "$BIN_DIR/sync-federation.sh" --workspace "$ws"
   echo "Added and synced: $target_dir"
+  local proj_id
+  proj_id="$(python3 -c 'import sys,uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, f"empire-agy-project:{sys.argv[1]}"))' "$slug")"
+  echo "Project ID: $proj_id"
 }
 
 cmd_audit() {
