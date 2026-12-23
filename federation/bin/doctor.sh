@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+resolve_self() {
+  local src="${BASH_SOURCE[0]}"
+  while [[ -L "$src" ]]; do
+    local dir
+    dir="$(cd -P -- "$(dirname -- "$src")" && pwd -P)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P -- "$(dirname -- "$src")" && pwd -P
+}
+
+export PATH="$HOME/.local/bin:$PATH"
+BIN_DIR="$(resolve_self)"
 SYNC_SCRIPT="$BIN_DIR/sync-federation.sh"
 QUOTA_BIN="$BIN_DIR/empire-quota"
 
