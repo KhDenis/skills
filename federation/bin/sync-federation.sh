@@ -204,6 +204,7 @@ if [[ "$OVERLAY_REAL" != "$EMPIRE_CFG_REAL" ]]; then
     "SKILLS.md"
     "skills"
     "workspace-manifest.json"
+    "ARCHITECTURE.md"
   )
   for item in "${OVERLAY_ITEMS[@]}"; do
     if [[ "$item" == "quota.json" ]]; then
@@ -408,15 +409,24 @@ except BaseException:
 PY
 }
 
+MANIFEST_FILE=""
+if [[ -f "$OVERLAY_REAL/workspace-manifest.json" ]]; then
+  MANIFEST_FILE="$OVERLAY_REAL/workspace-manifest.json"
+elif [[ -f "$EMPIRE_CFG/workspace-manifest.json" ]]; then
+  MANIFEST_FILE="$EMPIRE_CFG/workspace-manifest.json"
+fi
+
 update_codex_toml() {
   local cfg="$1"
-  python3 - "$cfg" "$MCP_URL" "$WORKSPACE_DIR" "$MODE" <<'PY'
-import os, pathlib, re, sys, tempfile
+  python3 - "$cfg" "$MCP_URL" "$WORKSPACE_DIR" "$MODE" "$ROLE" "$MANIFEST_FILE" <<'PY'
+import json, os, pathlib, re, sys, tempfile
 
 path = pathlib.Path(sys.argv[1])
 url = sys.argv[2]
 workspace = sys.argv[3]
 mode = sys.argv[4]
+role = sys.argv[5]
+manifest_path = sys.argv[6]
 
 text = path.read_text(encoding="utf-8") if path.exists() else ""
 lines = text.splitlines(keepends=True)
@@ -493,6 +503,23 @@ proj_header = f'projects."{ws_escaped}"'
 apply_section(sections, "mcp_servers.godecor", "url", url_toml)
 apply_section(sections, proj_header, "trust_level", '"trusted"')
 
+if role == "center" and manifest_path and pathlib.Path(manifest_path).is_file():
+    mdata = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
+    ws_path = pathlib.Path(workspace).expanduser()
+    for grp, items in (mdata.get("groups") or {}).items():
+        if not isinstance(items, dict):
+            continue
+        for key, spec in items.items():
+            if not isinstance(spec, dict):
+                continue
+            rel = spec.get("path") or f"{grp}/{key}"
+            p = pathlib.Path(os.path.expandvars(os.path.expanduser(rel)))
+            if not p.is_absolute():
+                p = ws_path / p
+            if p.exists():
+                p_esc = str(p).replace("\\", "\\\\").replace('"', '\\"')
+                apply_section(sections, f'projects."{p_esc}"', "trust_level", '"trusted"')
+
 parts = []
 if preamble:
     parts.append("".join(preamble))
@@ -551,6 +578,142 @@ for cfg in "${CODEX_CFGS[@]}"; do
     ERRORS=$((ERRORS + 1))
   fi
 done
+
+# 4b. Workspace ARCHITECTURE.md symlink & Antigravity projects SSOT (center role)
+if [[ "$ROLE" == "center" && -f "$OVERLAY_REAL/ARCHITECTURE.md" ]]; then
+  sync_symlink "$OVERLAY_REAL/ARCHITECTURE.md" "$WORKSPACE_DIR/ARCHITECTURE.md"
+fi
+
+sync_antigravity_projects() {
+  if [[ "$ROLE" != "center" || -z "$MANIFEST_FILE" || ! -f "$MANIFEST_FILE" ]]; then
+    return 0
+  fi
+  python3 - "$MANIFEST_FILE" "$WORKSPACE_DIR" "$HOME/.gemini/config/projects" "$HOME/.gemini/config/projects.bak-sync" "$MODE" <<'PY'
+import json, os, pathlib, shutil, sys, tempfile, time, uuid
+
+manifest_path = pathlib.Path(sys.argv[1])
+ws_dir = pathlib.Path(sys.argv[2]).expanduser()
+proj_dir = pathlib.Path(sys.argv[3])
+bak_dir = pathlib.Path(sys.argv[4])
+mode = sys.argv[5]
+
+PREFIX_MAP = {
+    "domains": "[Domain]",
+    "factories": "[Factory]",
+    "platform": "[Platform]",
+    "projects": "[Project]",
+    "personal": "[Personal]",
+}
+
+ACRONYMS = {
+    "crm": "CRM",
+    "kb": "KB",
+    "kp": "KP",
+    "kps": "KPs",
+    "ha": "HA",
+    "cdek": "CDEK",
+    "mir": "MIR",
+    "godecor": "GoDecor",
+}
+
+def format_title(slug, spec):
+    if spec.get("title"):
+        return str(spec["title"]).strip()
+    parts = [ACRONYMS.get(tok.lower(), tok.capitalize()) for tok in slug.split("-") if tok]
+    return " ".join(parts) if parts else slug
+
+def make_entry(key, display_name, abs_path):
+    uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"empire-agy-project:{key}"))
+    return uid, {
+        "id": uid,
+        "name": display_name,
+        "projectResources": {
+            "resources": [
+                {
+                    "folderUri": f"file://{abs_path}"
+                }
+            ]
+        },
+        "permissionGrants": {
+            "v2Migrated": True
+        },
+        "settings": {},
+        "isWorkspaceOnly": False,
+    }
+
+mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+expected = {}
+
+root_uid, root_obj = make_entry("_root", "00 · Workspace (All)", str(ws_dir))
+expected[f"{root_uid}.json"] = root_obj
+
+for grp, items in (mdata.get("groups") or {}).items():
+    if not isinstance(items, dict):
+        continue
+    prefix = PREFIX_MAP.get(grp, f"[{grp.capitalize()}]")
+    for slug, spec in items.items():
+        if not isinstance(spec, dict):
+            continue
+        rel = spec.get("path") or f"{grp}/{slug}"
+        p = pathlib.Path(os.path.expandvars(os.path.expanduser(rel)))
+        if not p.is_absolute():
+            p = ws_dir / p
+        title = format_title(slug, spec)
+        uid, obj = make_entry(slug, f"{prefix} {title}", str(p))
+        expected[f"{uid}.json"] = obj
+
+preserve = {"default-cli-project.json"}
+errors = []
+
+if mode == "sync":
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+for fname, obj in expected.items():
+    target = proj_dir / fname
+    desired = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    if mode == "check":
+        if not target.is_file():
+            errors.append(f"Missing Antigravity project JSON: {target} ({obj['name']})")
+        elif target.read_text(encoding="utf-8") != desired:
+            errors.append(f"Out-of-sync Antigravity project JSON: {target} ({obj['name']})")
+    else:
+        if target.is_file() and target.read_text(encoding="utf-8") == desired:
+            continue
+        fd, tmp = tempfile.mkstemp(prefix=".agy_proj.", suffix=".tmp", dir=str(proj_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(desired)
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+if proj_dir.is_dir():
+    for entry in sorted(proj_dir.glob("*.json")):
+        if entry.name in preserve or entry.name in expected:
+            continue
+        if mode == "check":
+            errors.append(f"Orphan Antigravity project JSON outside manifest: {entry}")
+        else:
+            bak_dir.mkdir(parents=True, exist_ok=True)
+            dst = bak_dir / entry.name
+            if dst.exists():
+                dst = bak_dir / f"{entry.stem}.{int(time.time())}{entry.suffix}"
+            shutil.move(str(entry), str(dst))
+
+if errors:
+    for e in errors:
+        print(f"ERROR: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+if ! sync_antigravity_projects; then
+  ERRORS=$((ERRORS + 1))
+fi
 
 # 5. Install/check portable CLI symlinks in ~/.local/bin/
 LOCAL_BIN="$HOME/.local/bin"

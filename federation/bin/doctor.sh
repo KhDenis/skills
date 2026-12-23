@@ -171,6 +171,18 @@ if [[ "$ROLE" == "center" ]]; then
   fi
 fi
 
+# 9. Architecture & SSOT audit on center
+if [[ "$ROLE" == "center" ]]; then
+  echo
+  if audit_out="$("$BIN_DIR/fed" audit 2>&1)"; then
+    ok "fed audit"
+    printf '%s\n' "$audit_out" | tail -n 1 | sed 's/^/       /'
+  else
+    fail "fed audit"
+    printf '%s\n' "$audit_out" | sed 's/^/       /'
+  fi
+fi
+
 echo
 echo "Summary: failures=$FAIL warnings=$WARN"
 if ((FAIL > 0)); then

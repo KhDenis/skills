@@ -266,6 +266,292 @@ sys.exit(1)
 PY
 }
 
+
+find_manifest_path() {
+  local cand
+  for cand in \
+    "${EMPIRE_OVERLAY_DIR:-}/workspace-manifest.json" \
+    "$HOME/.config/empire/workspace-manifest.json" \
+    "$HOME/workspace/domains/godecor/empire/workspace-manifest.json" \
+    "$HOME/Projects/GoDecor/source/empire/workspace-manifest.json"; do
+    if [[ -n "$cand" && -f "$cand" ]]; then
+      python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_workspace_root() {
+  if [[ -n "${EMPIRE_WORKSPACE:-}" && -d "${EMPIRE_WORKSPACE}" ]]; then
+    python3 -c 'import os,sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "${EMPIRE_WORKSPACE}"
+    return 0
+  fi
+  if [[ -d "$HOME/workspace" ]]; then
+    printf '%s\n' "$HOME/workspace"
+    return 0
+  fi
+  printf '%s\n' "$HOME/Projects"
+}
+
+cmd_add() {
+  local group="${1:-}" slug="${2:-}"
+  shift 2 2>/dev/null || true
+  local title="" repo="" aliases=""
+  while (($#)); do
+    case "$1" in
+      --title) [[ $# -ge 2 ]] || { echo "ERROR: --title requires a value" >&2; exit 2; }; title="$2"; shift 2 ;;
+      --repo)  [[ $# -ge 2 ]] || { echo "ERROR: --repo requires a value" >&2; exit 2; }; repo="$2"; shift 2 ;;
+      --alias) [[ $# -ge 2 ]] || { echo "ERROR: --alias requires a value" >&2; exit 2; }; aliases="$2"; shift 2 ;;
+      -h|--help)
+        echo "Usage: fed add <group> <slug> [--title \"...\"] [--repo \"...\"] [--alias \"a,b\"]"
+        exit 0 ;;
+      *) echo "ERROR: unknown option for fed add: $1" >&2; exit 2 ;;
+    esac
+  done
+
+  if [[ -z "$group" || -z "$slug" ]]; then
+    echo "Usage: fed add <group> <slug> [--title \"...\"] [--repo \"...\"] [--alias \"a,b\"]" >&2
+    exit 2
+  fi
+
+  local manifest ws target_dir
+  manifest="$(find_manifest_path)" || { echo "ERROR: workspace-manifest.json not found" >&2; exit 1; }
+  ws="$(resolve_workspace_root)"
+
+  target_dir="$(python3 - "$manifest" "$ws" "$group" "$slug" "$title" "$repo" "$aliases" <<'PY'
+import json, pathlib, re, sys
+
+manifest_path = pathlib.Path(sys.argv[1])
+ws = pathlib.Path(sys.argv[2])
+group, slug, title, repo, aliases_raw = sys.argv[3:8]
+
+ALLOWED_GROUPS = ("platform", "factories", "domains", "projects", "personal")
+if group not in ALLOWED_GROUPS:
+    print(f"ERROR: invalid group {group!r} (allowed: {', '.join(ALLOWED_GROUPS)})", file=sys.stderr)
+    sys.exit(2)
+
+if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,48}", slug):
+    print(f"ERROR: invalid slug {slug!r} (must match ^[a-z0-9][a-z0-9-]{{1,48}}$)", file=sys.stderr)
+    sys.exit(2)
+
+data = json.loads(manifest_path.read_text(encoding="utf-8"))
+groups = data.setdefault("groups", {})
+new_tokens = sorted(t for t in slug.split("-") if t)
+new_aliases = [a.strip().lower() for a in aliases_raw.split(",") if a.strip()]
+
+for gname, items in groups.items():
+    if not isinstance(items, dict):
+        continue
+    for k, spec in items.items():
+        if slug == k:
+            print(f"ERROR: project slug {slug!r} already exists in group {gname!r}", file=sys.stderr)
+            sys.exit(1)
+        existing_aliases = [str(a).lower() for a in ((spec or {}).get("aliases") or [])]
+        if slug in existing_aliases:
+            print(f"ERROR: slug {slug!r} collides with alias of {gname}/{k}", file=sys.stderr)
+            sys.exit(1)
+        for na in new_aliases:
+            if na == k or na in existing_aliases:
+                print(f"ERROR: alias {na!r} collides with {gname}/{k}", file=sys.stderr)
+                sys.exit(1)
+        if sorted(t for t in k.split("-") if t) == new_tokens:
+            print(f"ERROR: slug {slug!r} is a token-set anagram of existing project {gname}/{k}", file=sys.stderr)
+            sys.exit(1)
+
+rel = f"{group}/{slug}"
+entry = {"path": rel, "sync": "git" if repo else "local"}
+if title:
+    entry["title"] = title
+if repo:
+    entry["repo"] = repo
+if new_aliases:
+    entry["aliases"] = new_aliases
+
+groups.setdefault(group, {})[slug] = entry
+manifest_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+print(str(ws / rel))
+PY
+)"
+
+  mkdir -p -- "$target_dir"
+  if [[ "$group" != "personal" && ! -d "$target_dir/.git" ]]; then
+    git -C "$target_dir" init -q
+  fi
+  cmd_init "$target_dir"
+  "$BIN_DIR/sync-federation.sh" --workspace "$ws"
+  echo "Added and synced: $target_dir"
+}
+
+cmd_audit() {
+  local manifest ws role
+  manifest="$(find_manifest_path)" || { echo "[FAIL] workspace-manifest.json not found" >&2; exit 1; }
+  ws="$(resolve_workspace_root)"
+  role="$(detect_role)"
+
+  python3 - "$manifest" "$ws" "$role" <<'PY'
+import json, os, pathlib, re, sys, time, uuid
+
+manifest_path = pathlib.Path(sys.argv[1])
+ws = pathlib.Path(sys.argv[2])
+role = sys.argv[3]
+
+fails = 0
+warns = 0
+
+def ok(msg):   print(f"[OK]   {msg}")
+def warn(msg):
+    global warns
+    warns += 1
+    print(f"[WARN] {msg}")
+def fail(msg):
+    global fails
+    fails += 1
+    print(f"[FAIL] {msg}")
+
+print(f"== Federation Audit == (role={role}, workspace={ws})")
+
+ALLOWED_LAYERS = ("platform", "factories", "domains", "projects", "personal")
+ALLOWED_ROOT = set(ALLOWED_LAYERS) | {"worktrees", "scratch", "ARCHITECTURE.md", "README.md", ".gitignore"}
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+NOW = time.time()
+TTL_SEC = 14 * 86400
+MAX_ROOT_BYTES = 25 * 1024 * 1024
+
+# Gate 1: Root cleanliness
+extra_root = sorted(e.name for e in ws.iterdir() if e.name not in ALLOWED_ROOT)
+if extra_root:
+    fail(f"Gate 1 (Root): unexpected top-level entries: {', '.join(extra_root)}")
+else:
+    ok("Gate 1 (Root): only allowed top-level entries present")
+
+# Load manifest
+mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+manifest_entries = {}
+for grp, items in (mdata.get("groups") or {}).items():
+    if not isinstance(items, dict):
+        continue
+    for slug, spec in items.items():
+        if not isinstance(spec, dict):
+            continue
+        rel = spec.get("path") or f"{grp}/{slug}"
+        p = pathlib.Path(os.path.expandvars(os.path.expanduser(rel)))
+        if not p.is_absolute():
+            p = ws / p
+        manifest_entries[(grp, slug)] = p
+
+# Gate 2: Manifest SSOT
+g2_err = 0
+for grp in ALLOWED_LAYERS:
+    gdir = ws / grp
+    if not gdir.is_dir():
+        fail(f"Gate 2 (Manifest): missing layer directory {gdir}")
+        g2_err += 1
+        continue
+    for e in sorted(gdir.iterdir()):
+        if not e.is_dir():
+            fail(f"Gate 2 (Manifest): non-directory entry inside layer: {e}")
+            g2_err += 1
+            continue
+        if (grp, e.name) not in manifest_entries:
+            fail(f"Gate 2 (Manifest): unregistered dir: {grp}/{e.name}")
+            g2_err += 1
+for (grp, slug), p in sorted(manifest_entries.items()):
+    if not p.is_dir():
+        fail(f"Gate 2 (Manifest): missing dir on disk for {grp}/{slug}: {p}")
+        g2_err += 1
+if g2_err == 0:
+    ok(f"Gate 2 (Manifest): 1:1 match ({len(manifest_entries)} projects)")
+
+# Gate 3: Naming & broken symlinks (depth <= 2)
+g3_err = 0
+for (grp, slug), p in sorted(manifest_entries.items()):
+    if not SLUG_RE.fullmatch(slug):
+        fail(f"Gate 3 (Naming): invalid slug {grp}/{slug}")
+        g3_err += 1
+for root_item in sorted(ws.iterdir()):
+    if root_item.is_symlink() and not root_item.exists():
+        fail(f"Gate 3 (Symlink): broken symlink {root_item}")
+        g3_err += 1
+    elif root_item.is_dir() and root_item.name in set(ALLOWED_LAYERS) | {"worktrees", "scratch"}:
+        for child in sorted(root_item.iterdir()):
+            if child.is_symlink() and not child.exists():
+                fail(f"Gate 3 (Symlink): broken symlink {child}")
+                g3_err += 1
+if g3_err == 0:
+    ok("Gate 3 (Naming & Symlinks): all slugs kebab-case, zero broken symlinks")
+
+# Gate 4: Bridge files in every project
+g4_err = 0
+for (grp, slug), p in sorted(manifest_entries.items()):
+    if not p.is_dir():
+        continue
+    agents_md = p / "AGENTS.md"
+    bridge = p / ".agents/rules/00-federation-agents.md"
+    if not agents_md.is_file():
+        fail(f"Gate 4 (Bridge): missing AGENTS.md in {grp}/{slug}")
+        g4_err += 1
+    if not bridge.is_file():
+        fail(f"Gate 4 (Bridge): missing .agents/rules/00-federation-agents.md in {grp}/{slug}")
+        g4_err += 1
+if g4_err == 0:
+    ok("Gate 4 (Bridge): AGENTS.md + .agents/rules bridge present in all projects")
+
+# Gate 5: Antigravity & Codex sync (center role)
+if role == "center":
+    g5_err = 0
+    proj_dir = pathlib.Path.home() / ".gemini/config/projects"
+    expected_files = {f"{uuid.uuid5(uuid.NAMESPACE_URL, 'empire-agy-project:_root')}.json"}
+    for (_, slug) in manifest_entries:
+        expected_files.add(f"{uuid.uuid5(uuid.NAMESPACE_URL, f'empire-agy-project:{slug}')}.json")
+    preserve = {"default-cli-project.json"}
+    actual_files = {p.name for p in proj_dir.glob("*.json")} if proj_dir.is_dir() else set()
+    missing_agy = sorted(expected_files - actual_files)
+    orphan_agy = sorted(actual_files - expected_files - preserve)
+    if missing_agy:
+        fail(f"Gate 5 (Antigravity): {len(missing_agy)} missing project JSON(s)")
+        g5_err += 1
+    if orphan_agy:
+        fail(f"Gate 5 (Antigravity): orphan project JSON(s): {', '.join(orphan_agy)}")
+        g5_err += 1
+
+    codex_spb = pathlib.Path.home() / ".codex-godecor-spb/config.toml"
+    codex_cfg_text = codex_spb.read_text(encoding="utf-8") if codex_spb.is_file() else ""
+    untrusted = []
+    for (_, slug), p in sorted(manifest_entries.items()):
+        if p.is_dir() and f'[projects."{p}"]' not in codex_cfg_text:
+            untrusted.append(slug)
+    if untrusted:
+        fail(f"Gate 5 (Codex): untrusted project(s) in config.toml: {', '.join(untrusted)}")
+        g5_err += 1
+    if g5_err == 0:
+        ok(f"Gate 5 (AGY & Codex Sync): {len(expected_files)} AGY entries, all projects trusted in Codex")
+
+# Gate 6: Clutter & TTL warnings
+for tmp_dir_name in ("scratch", "worktrees"):
+    tdir = ws / tmp_dir_name
+    if tdir.is_dir():
+        for child in sorted(tdir.iterdir()):
+            age = NOW - child.stat().st_mtime if child.exists() else 0
+            if age > TTL_SEC:
+                warn(f"Gate 6 (TTL): {tmp_dir_name}/{child.name} older than 14 days ({int(age // 86400)}d)")
+
+for (grp, slug), p in sorted(manifest_entries.items()):
+    if not p.is_dir():
+        continue
+    if grp in ("platform", "factories", "domains") and not (p / ".git").exists():
+        warn(f"Gate 6 (Git): {grp}/{slug} is not a git repository")
+    for item in sorted(p.iterdir()):
+        if item.is_file():
+            sz = item.stat().st_size
+            if sz > MAX_ROOT_BYTES:
+                warn(f"Gate 6 (Size): {grp}/{slug}/{item.name} is {sz // (1024*1024)} MB (>25 MB)")
+
+print(f"Audit summary: failures={fails} warnings={warns}")
+sys.exit(1 if fails > 0 else 0)
+PY
+}
+
 usage() {
   cat <<'EOF'
 Usage: fed [command] [args...]
@@ -282,6 +568,8 @@ Commands:
   doctor                 Run doctor.sh
   quota [args...]        Run empire-quota
   go <name>              Print project path from workspace-manifest.json
+  add <group> <slug>     Register & initialize a new project in manifest + AGY/Codex
+  audit                  Verify workspace cleanliness, SSOT manifest, AGY/Codex sync
 EOF
 }
 
@@ -349,6 +637,12 @@ case "$sub" in
     ;;
   go)
     cmd_go "${1:-}"
+    ;;
+  add)
+    cmd_add "$@"
+    ;;
+  audit)
+    cmd_audit
     ;;
   -h|--help|help)
     usage
