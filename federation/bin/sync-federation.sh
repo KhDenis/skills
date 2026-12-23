@@ -622,8 +622,8 @@ def format_title(slug, spec):
     parts = [ACRONYMS.get(tok.lower(), tok.capitalize()) for tok in slug.split("-") if tok]
     return " ".join(parts) if parts else slug
 
-def make_entry(key, display_name, abs_path):
-    uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"empire-agy-project:{key}"))
+def make_entry(key, display_name, abs_path, explicit_id=None):
+    uid = str(explicit_id).strip() if explicit_id else str(uuid.uuid5(uuid.NAMESPACE_URL, f"empire-agy-project:{key}"))
     return uid, {
         "id": uid,
         "name": display_name,
@@ -641,6 +641,17 @@ def make_entry(key, display_name, abs_path):
         "isWorkspaceOnly": False,
     }
 
+def extract_uris(obj):
+    uris = set()
+    res = ((obj or {}).get("projectResources") or {}).get("resources") or []
+    for r in res:
+        if not isinstance(r, dict):
+            continue
+        u = r.get("folderUri") or (r.get("gitFolder") or {}).get("folderUri")
+        if u:
+            uris.add(str(u).rstrip("/"))
+    return uris
+
 mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
 expected = {}
 
@@ -656,7 +667,7 @@ for grp, items in (mdata.get("groups") or {}).items():
         if not p.is_absolute():
             p = ws_dir / p
         title = format_title(slug, spec)
-        uid, obj = make_entry(slug, f"{prefix} {title}", str(p))
+        uid, obj = make_entry(slug, f"{prefix} {title}", str(p), spec.get("agy_project_id"))
         expected[f"{uid}.json"] = obj
 
 preserve = {"default-cli-project.json"}
@@ -667,15 +678,35 @@ if mode == "sync":
 
 for fname, obj in expected.items():
     target = proj_dir / fname
-    desired = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    exp_uri = next(iter(extract_uris(obj)), "").rstrip("/")
+    cur_obj = None
+    in_sync = False
+    if target.is_file():
+        try:
+            cur_obj = json.loads(target.read_text(encoding="utf-8"))
+        except Exception:
+            cur_obj = None
+        if isinstance(cur_obj, dict):
+            cur_uris = extract_uris(cur_obj)
+            if cur_obj.get("id") == obj["id"] and cur_obj.get("name") == obj["name"] and exp_uri in cur_uris:
+                in_sync = True
     if mode == "check":
         if not target.is_file():
             errors.append(f"Missing Antigravity project JSON: {target} ({obj['name']})")
-        elif target.read_text(encoding="utf-8") != desired:
+        elif not in_sync:
             errors.append(f"Out-of-sync Antigravity project JSON: {target} ({obj['name']})")
     else:
-        if target.is_file() and target.read_text(encoding="utf-8") == desired:
+        if in_sync:
             continue
+        merged = dict(cur_obj) if isinstance(cur_obj, dict) else {}
+        merged["id"] = obj["id"]
+        merged["name"] = obj["name"]
+        if exp_uri not in extract_uris(merged):
+            merged["projectResources"] = obj["projectResources"]
+        merged.setdefault("permissionGrants", obj["permissionGrants"])
+        merged.setdefault("settings", obj["settings"])
+        merged.setdefault("isWorkspaceOnly", obj["isWorkspaceOnly"])
+        desired = json.dumps(merged, ensure_ascii=False, indent=2) + "\n"
         fd, tmp = tempfile.mkstemp(prefix=".agy_proj.", suffix=".tmp", dir=str(proj_dir))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:

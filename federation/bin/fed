@@ -439,6 +439,7 @@ else:
 # Load manifest
 mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
 manifest_entries = {}
+manifest_specs = {}
 for grp, items in (mdata.get("groups") or {}).items():
     if not isinstance(items, dict):
         continue
@@ -450,6 +451,7 @@ for grp, items in (mdata.get("groups") or {}).items():
         if not p.is_absolute():
             p = ws / p
         manifest_entries[(grp, slug)] = p
+        manifest_specs[(grp, slug)] = spec
 
 # Gate 2: Manifest SSOT
 g2_err = 0
@@ -513,8 +515,10 @@ if role == "center":
     g5_err = 0
     proj_dir = pathlib.Path.home() / ".gemini/config/projects"
     expected_files = set()
-    for (_, slug) in manifest_entries:
-        expected_files.add(f"{uuid.uuid5(uuid.NAMESPACE_URL, f'empire-agy-project:{slug}')}.json")
+    for (grp, slug) in manifest_entries:
+        exp_id = manifest_specs[(grp, slug)].get("agy_project_id")
+        uid = str(exp_id).strip() if exp_id else str(uuid.uuid5(uuid.NAMESPACE_URL, f"empire-agy-project:{slug}"))
+        expected_files.add(f"{uid}.json")
     preserve = {"default-cli-project.json"}
     actual_files = {p.name for p in proj_dir.glob("*.json")} if proj_dir.is_dir() else set()
     missing_agy = sorted(expected_files - actual_files)
