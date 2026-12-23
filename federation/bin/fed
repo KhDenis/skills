@@ -49,13 +49,24 @@ detect_role() {
 }
 
 apply_center_proxy() {
-  local role
+  local role proxy_url=""
   role="$(detect_role)"
-  if [[ "$role" == "center" ]] && port_open 127.0.0.1 10808; then
-    export HTTP_PROXY="${HTTP_PROXY:-http://127.0.0.1:10808}"
-    export HTTPS_PROXY="${HTTPS_PROXY:-http://127.0.0.1:10808}"
-    export ALL_PROXY="${ALL_PROXY:-http://127.0.0.1:10808}"
-    export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1,.local,10.66.66.0/24,192.168.0.0/16}"
+  if [[ "$role" == "center" ]]; then
+    if port_open 127.0.0.1 10809; then
+      proxy_url="http://127.0.0.1:10809"
+    elif port_open 127.0.0.1 10808; then
+      proxy_url="http://127.0.0.1:10808"
+    fi
+    if [[ -n "$proxy_url" ]]; then
+      export HTTP_PROXY="${HTTP_PROXY:-$proxy_url}"
+      export HTTPS_PROXY="${HTTPS_PROXY:-$proxy_url}"
+      export ALL_PROXY="${ALL_PROXY:-$proxy_url}"
+      export http_proxy="${http_proxy:-$HTTP_PROXY}"
+      export https_proxy="${https_proxy:-$HTTPS_PROXY}"
+      export all_proxy="${all_proxy:-$ALL_PROXY}"
+      export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1,.local,10.66.66.0/24,192.168.0.0/16}"
+      export no_proxy="${no_proxy:-$NO_PROXY}"
+    fi
   fi
 }
 
