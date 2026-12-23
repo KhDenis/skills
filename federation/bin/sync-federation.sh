@@ -644,9 +644,6 @@ def make_entry(key, display_name, abs_path):
 mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
 expected = {}
 
-root_uid, root_obj = make_entry("_root", "00 · Workspace (All)", str(ws_dir))
-expected[f"{root_uid}.json"] = root_obj
-
 for grp, items in (mdata.get("groups") or {}).items():
     if not isinstance(items, dict):
         continue

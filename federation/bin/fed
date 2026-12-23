@@ -512,7 +512,7 @@ if g4_err == 0:
 if role == "center":
     g5_err = 0
     proj_dir = pathlib.Path.home() / ".gemini/config/projects"
-    expected_files = {f"{uuid.uuid5(uuid.NAMESPACE_URL, 'empire-agy-project:_root')}.json"}
+    expected_files = set()
     for (_, slug) in manifest_entries:
         expected_files.add(f"{uuid.uuid5(uuid.NAMESPACE_URL, f'empire-agy-project:{slug}')}.json")
     preserve = {"default-cli-project.json"}
