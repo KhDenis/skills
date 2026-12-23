@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_self() {
+  local src="${BASH_SOURCE[0]}"
+  while [[ -L "$src" ]]; do
+    local dir
+    dir="$(cd -P -- "$(dirname -- "$src")" && pwd -P)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P -- "$(dirname -- "$src")" && pwd -P
+}
+
+BIN_DIR="$(resolve_self)"
+FED_DIR="$(cd -P -- "$BIN_DIR/.." && pwd -P)"
+TEMPLATE_BRIDGE="$FED_DIR/templates/project-agents-bridge.md"
+
+port_open() {
+  local host="$1" port="$2"
+  python3 - "$host" "$port" <<'PY' 2>/dev/null
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.5)
+try:
+    sys.exit(0 if s.connect_ex((host, port)) == 0 else 1)
+finally:
+    s.close()
+PY
+}
+
+detect_role() {
+  if [[ -n "${EMPIRE_ROLE:-}" ]]; then
+    printf '%s\n' "$EMPIRE_ROLE"
+    return 0
+  fi
+  local hn=""
+  hn="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
+  if [[ "$hn" == godecor-core* ]]; then
+    printf 'center\n'
+    return 0
+  fi
+  if port_open 127.0.0.1 18870; then
+    printf 'center\n'
+    return 0
+  fi
+  printf 'client\n'
+}
+
+apply_center_proxy() {
+  local role
+  role="$(detect_role)"
+  if [[ "$role" == "center" ]] && port_open 127.0.0.1 10808; then
+    export HTTP_PROXY="${HTTP_PROXY:-http://127.0.0.1:10808}"
+    export HTTPS_PROXY="${HTTPS_PROXY:-http://127.0.0.1:10808}"
+    export ALL_PROXY="${ALL_PROXY:-http://127.0.0.1:10808}"
+    export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1,.local,10.66.66.0/24,192.168.0.0/16}"
+  fi
+}
+
+realpath_safe() {
+  python3 - "$1" <<'PY' 2>/dev/null || printf '%s\n' "$1"
+import os, sys
+print(os.path.realpath(os.path.expanduser(sys.argv[1])))
+PY
+}
+
+has_profile_arg() {
+  local a
+  for a in "$@"; do
+    case "$a" in
+      -p|--profile|-p=*|--profile=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+cmd_status() {
+  local role host mcp_port project
+  role="$(detect_role)"
+  host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'unknown')"
+  project="$(pwd)"
+  if [[ "$role" == "center" ]]; then
+    mcp_port=18870
+  else
+    mcp_port=18876
+  fi
+
+  echo "Host:    $host ($role)"
+  echo "Project: $project"
+  if [[ -f "$project/AGENTS.md" ]]; then
+    echo "AGENTS:  present ($project/AGENTS.md)"
+  else
+    echo "AGENTS:  missing"
+  fi
+  if [[ -d "$project/.agents/rules" ]]; then
+    local rule_count
+    rule_count="$(find "$project/.agents/rules" -maxdepth 1 -type f -name '*.md' 2>/dev/null | wc -l | tr -d ' ')"
+    echo "Rules:   .agents/rules/ ($rule_count .md files)"
+  else
+    echo "Rules:   .agents/rules/ missing"
+  fi
+  if port_open 127.0.0.1 "$mcp_port"; then
+    echo "MCP:     godecor OK (http://127.0.0.1:${mcp_port}/mcp)"
+  else
+    echo "MCP:     godecor UNREACHABLE (127.0.0.1:${mcp_port})"
+  fi
+  if [[ -x "$BIN_DIR/empire-quota" ]]; then
+    echo "Quota:"
+    "$BIN_DIR/empire-quota" 2>&1 | sed 's/^/  /' || true
+  elif command -v empire-quota >/dev/null 2>&1; then
+    echo "Quota:"
+    empire-quota 2>&1 | sed 's/^/  /' || true
+  else
+    echo "Quota:   empire-quota not installed"
+  fi
+}
+
+cmd_init() {
+  local target_dir="${1:-.}"
+  if [[ ! -d "$target_dir" ]]; then
+    echo "ERROR: directory not found: $target_dir" >&2
+    exit 1
+  fi
+  target_dir="$(cd -P -- "$target_dir" && pwd -P)"
+  local rules_dir="$target_dir/.agents/rules"
+  local bridge_file="$rules_dir/00-federation-agents.md"
+  local agents_file="$target_dir/AGENTS.md"
+  local proj_name
+  proj_name="$(basename -- "$target_dir")"
+
+  if [[ ! -f "$agents_file" ]]; then
+    cat > "$agents_file" <<EOF
+# $proj_name — AGENTS.md
+
+Shared instructions for Antigravity (\`agy\`) and Codex (\`codex\`).
+
+- Global L1 rules: \`~/.config/empire/GLOBAL_AGENTS.md\`
+- Topology (when working with hosts/SSH/ports): \`~/.config/empire/TOPOLOGY.md\`
+- Keep \`1 chat = 1 task/sprint\`, answer in Russian, never replace \`UNKNOWN\` with \`0\`, no secrets in Git.
+EOF
+    echo "Created: $agents_file"
+  else
+    echo "Kept existing: $agents_file"
+  fi
+
+  mkdir -p -- "$rules_dir"
+  if [[ ! -f "$bridge_file" ]]; then
+    if [[ -f "$TEMPLATE_BRIDGE" ]]; then
+      cp -- "$TEMPLATE_BRIDGE" "$bridge_file"
+    else
+      cat > "$bridge_file" <<'EOF'
+---
+trigger: always_on
+---
+
+# Federation Bridge (Antigravity + Codex)
+
+Follow the shared repository instructions in `AGENTS.md` and `~/.config/empire/GLOBAL_AGENTS.md`.
+EOF
+    fi
+    echo "Created: $bridge_file"
+    # Keep git status clean for repos that don't track .agents/
+    if [[ -d "$target_dir/.git" ]] && ! git -C "$target_dir" ls-files --error-unmatch ".agents/rules/00-federation-agents.md" >/dev/null 2>&1; then
+      local excl="$target_dir/.git/info/exclude"
+      mkdir -p -- "$(dirname -- "$excl")"
+      grep -qxF ".agents/rules/00-federation-agents.md" "$excl" 2>/dev/null || printf '\n.agents/rules/00-federation-agents.md\n' >> "$excl"
+    fi
+  else
+    echo "Kept existing: $bridge_file"
+  fi
+}
+
+cmd_go() {
+  local needle="${1:-}"
+  if [[ -z "$needle" ]]; then
+    echo "Usage: fed go <name>" >&2
+    exit 2
+  fi
+  python3 - "$needle" <<'PY'
+import json, os, pathlib, sys
+
+needle = sys.argv[1].strip().lower()
+home = pathlib.Path.home()
+
+candidates = []
+env_overlay = os.environ.get("EMPIRE_OVERLAY_DIR")
+if env_overlay:
+    candidates.append(pathlib.Path(env_overlay).expanduser() / "workspace-manifest.json")
+candidates.extend([
+    home / ".config" / "empire" / "workspace-manifest.json",
+    home / "workspace" / "domains" / "godecor" / "empire" / "workspace-manifest.json",
+    home / "Projects" / "GoDecor" / "source" / "empire" / "workspace-manifest.json",
+])
+
+manifest_path = next((p for p in candidates if p.is_file()), None)
+if manifest_path is None:
+    print("ERROR: workspace-manifest.json not found", file=sys.stderr)
+    sys.exit(1)
+
+data = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+ws_candidates = []
+if os.environ.get("EMPIRE_WORKSPACE"):
+    ws_candidates.append(pathlib.Path(os.environ["EMPIRE_WORKSPACE"]).expanduser())
+ws_root = data.get("workspace_root")
+if ws_root:
+    ws_candidates.append(pathlib.Path(os.path.expandvars(os.path.expanduser(ws_root))))
+ws_candidates.extend([home / "workspace", home / "Projects"])
+ws = next((p for p in ws_candidates if p.is_dir()), ws_candidates[0])
+
+entries = []
+groups = data.get("groups") or {}
+for group_name, items in groups.items():
+    if isinstance(items, dict):
+        for key, spec in items.items():
+            if not isinstance(spec, dict):
+                continue
+            rel = spec.get("path") or f"{group_name}/{key}"
+            aliases = [a.lower() for a in (spec.get("aliases") or [])]
+            legacy_rel = spec.get("air_path") or spec.get("legacy_path")
+            entries.append((key.lower(), group_name.lower(), rel, aliases, legacy_rel))
+    elif isinstance(items, list):
+        for spec in items:
+            if not isinstance(spec, dict):
+                continue
+            key = str(spec.get("name") or "").lower()
+            rel = spec.get("path") or f"{group_name}/{spec.get('name', '')}"
+            aliases = [a.lower() for a in (spec.get("aliases") or [])]
+            legacy_rel = spec.get("air_path") or spec.get("legacy_path")
+            entries.append((key, group_name.lower(), rel, aliases, legacy_rel))
+
+def resolve_path(rel, legacy_rel):
+    p = pathlib.Path(os.path.expandvars(os.path.expanduser(rel)))
+    if not p.is_absolute():
+        p = ws / p
+    if p.exists():
+        return str(p)
+    if legacy_rel:
+        lp = pathlib.Path(os.path.expandvars(os.path.expanduser(legacy_rel)))
+        if lp.exists():
+            return str(lp)
+    return str(p)
+
+# Exact match first, then alias, then substring match
+for key, grp, rel, aliases, legacy_rel in entries:
+    if needle == key or needle == f"{grp}/{key}" or needle in aliases:
+        print(resolve_path(rel, legacy_rel))
+        sys.exit(0)
+
+matches = [
+    (key, grp, rel, aliases, legacy_rel)
+    for key, grp, rel, aliases, legacy_rel in entries
+    if needle in key or any(needle in a for a in aliases)
+]
+if len(matches) == 1:
+    print(resolve_path(matches[0][2], matches[0][4]))
+    sys.exit(0)
+if len(matches) > 1:
+    print(f"ERROR: ambiguous project '{needle}': " + ", ".join(m[0] for m in matches), file=sys.stderr)
+    sys.exit(1)
+
+print(f"ERROR: project not found in {manifest_path}: {needle}", file=sys.stderr)
+sys.exit(1)
+PY
+}
+
+usage() {
+  cat <<'EOF'
+Usage: fed [command] [args...]
+
+Commands:
+  status                 Show host, role, project, AGENTS/rules, MCP, quota (default)
+  agy [args...]          Launch Antigravity CLI in current project
+  codex|cx [args...]     Launch personal Codex (or commercial if single profile)
+  spb [args...]          Launch Codex with CODEX_HOME=~/.codex-godecor-spb
+  sol [args...]          Launch Codex SPB with -p sol
+  astra [args...]        Launch Codex SPB with -p astra
+  init [dir]             Initialize AGENTS.md + .agents/rules/00-federation-agents.md
+  sync [--check]         Run sync-federation.sh
+  doctor                 Run doctor.sh
+  quota [args...]        Run empire-quota
+  go <name>              Print project path from workspace-manifest.json
+EOF
+}
+
+sub="${1:-status}"
+shift || true
+
+case "$sub" in
+  status)
+    cmd_status
+    ;;
+  agy)
+    apply_center_proxy
+    exec agy "$@"
+    ;;
+  codex|cx)
+    apply_center_proxy
+    if [[ -d "$HOME/.codex" ]]; then
+      codex_real="$(realpath_safe "$HOME/.codex")"
+      spb_real="$(realpath_safe "$HOME/.codex-godecor-spb")"
+      if [[ "$codex_real" == "$spb_real" ]]; then
+        export CODEX_HOME="$HOME/.codex-godecor-spb"
+      else
+        export CODEX_HOME="$HOME/.codex"
+      fi
+    elif [[ -d "$HOME/.codex-godecor-spb" ]]; then
+      export CODEX_HOME="$HOME/.codex-godecor-spb"
+    fi
+    exec codex "$@"
+    ;;
+  spb)
+    apply_center_proxy
+    export CODEX_HOME="$HOME/.codex-godecor-spb"
+    exec codex "$@"
+    ;;
+  sol)
+    apply_center_proxy
+    export CODEX_HOME="$HOME/.codex-godecor-spb"
+    if has_profile_arg "$@"; then
+      exec codex "$@"
+    fi
+    exec codex -p sol "$@"
+    ;;
+  astra)
+    apply_center_proxy
+    export CODEX_HOME="$HOME/.codex-godecor-spb"
+    if has_profile_arg "$@"; then
+      exec codex "$@"
+    fi
+    exec codex -p astra "$@"
+    ;;
+  init)
+    cmd_init "${1:-.}"
+    ;;
+  sync)
+    exec "$BIN_DIR/sync-federation.sh" "$@"
+    ;;
+  doctor)
+    exec "$BIN_DIR/doctor.sh" "$@"
+    ;;
+  quota)
+    if [[ -x "$BIN_DIR/empire-quota" ]]; then
+      exec "$BIN_DIR/empire-quota" "$@"
+    fi
+    exec empire-quota "$@"
+    ;;
+  go)
+    cmd_go "${1:-}"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "Unknown command: $sub" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

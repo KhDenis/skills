@@ -75,9 +75,20 @@
       "repeat_process_downloaded": 0,
       "verified": "All five files decoded by Pillow and matched SHA-256 of archived reference files; five output files after repeat",
       "limits": "Existing user session reused without login. No production archive DB writes. Orderly bounded process stop, not a crash/power-loss test. Video/audio/documents, full sync/export and Go Decor pinned-version switch not checked."
+    },
+    {
+      "date": "2026-10-17",
+      "scenario": "install.sh on fresh target (Air); diagnose --offline --json; status and export-analysis on existing authorized archive (godecor golyansky profile, pre-0.3.1 scripts)",
+      "install": "install.sh --target /tmp/skills-e2e-install-test: installation_ok=true, all 6 deps (telethon 1.45.0, Pillow 11.3.0, PySocks 1.7.1, tqdm 4.70.1, python-dotenv 1.2.1, python-socks 3.1.1), env_file created, telegram_configured=false as expected for unconfigured profile",
+      "status_counts": "dialogs=354, approved=131, messages=292883, media=46510, downloaded_media=3635, projects=93",
+      "export_lines": 292883,
+      "export_fields": ["dialog_id", "id", "date", "sender_id", "sender", "text", "reply_to_msg_id", "media_kind", "media_name", "media_size", "dialog_title", "username"],
+      "repeat_export_lines": 292883,
+      "verified": "install_ok=true offline; export-analysis wrote 292883 lines matching messages count; provenance fields dialog_id/id/date/sender_id present; repeated export identical (idempotent); 66/66 synthetic unit tests pass",
+      "limits": "Export run against pre-0.3.1 godecor scripts (no atomic fsync for export); atomic fsync crash-safety of export tested only synthetically. No new Telegram sync. No Go Decor pinned-version switch. Direct TCP to Telegram DCs timed out on denis (proxy route not retested)."
     }
   ],
-  "status": "Canonical source; clean minimal install, bounded live photos, synthetic SQLite export/provenance and subprocess crash-resume verified. Go Decor pinned-version switch and broader live acceptance remain pending.",
+  "status": "Canonical source; install, offline doctor, bounded live photos, status+export-analysis on real data (292883 messages, 131 chats), provenance fields and idempotent repeat confirmed; 66/66 synthetic tests pass. Go Decor pinned-version switch pending.",
   "canonical_source": "KhDenis/skills: telegram-archive-research/assets/engine",
   "excluded_adapters": [
     "audio_notes.py export-kb remains in the private application because it writes the application KB schema",
